@@ -282,6 +282,12 @@ class GenerationResponse:
         generation_tps (float): The tokens-per-second for generation.
         peak_memory (float): The peak memory used so far in GB.
         finish_reason (str): The reason the response is being sent: "length", "stop" or `None`
+        accepted_prediction_tokens (int): For prompt-lookup / "predicted
+          outputs" decoding, the running count of tokens that matched the
+          reference prediction.
+        rejected_prediction_tokens (int): For prompt-lookup decoding, the
+          running count of draft tokens proposed from the prediction that
+          did not match the model's distribution.
     """
 
     text: str
@@ -294,6 +300,8 @@ class GenerationResponse:
     generation_tps: float
     peak_memory: float
     finish_reason: Optional[str] = None
+    accepted_prediction_tokens: int = 0
+    rejected_prediction_tokens: int = 0
 
 
 def maybe_quantize_kv_cache(prompt_cache, quantized_kv_start, kv_group_size, kv_bits):
@@ -720,12 +728,273 @@ def speculative_generate_step(
         _rewind_cache(num_draft, n)
 
 
+def prompt_lookup_generate_step(
+    prompt: mx.array,
+    model: nn.Module,
+    reference_ids: Sequence[int],
+    *,
+    num_draft_tokens: int = 4,
+    max_tokens: int = 256,
+    sampler: Optional[Callable[[mx.array], mx.array]] = None,
+    logits_processors: Optional[List[Callable[[mx.array, mx.array], mx.array]]] = None,
+    prompt_cache: Optional[Any] = None,
+    prefill_step_size: int = 512,
+    kv_bits: Optional[int] = None,
+    kv_group_size: int = 64,
+    quantized_kv_start: int = 0,
+    resync_ngram_max: int = 3,
+    resync_window: int = 32,
+) -> Generator[Tuple[int, mx.array, bool, int], None, None]:
+    """
+    Speculative decoding using a static reference sequence as the draft
+    source (OpenAI "Predicted Outputs" semantics). No draft model required.
+
+    Each round drafts up to ``num_draft_tokens`` tokens from ``reference_ids``
+    starting at a running pointer. The main model verifies them in a single
+    forward pass; accepted tokens match the prediction, rejected tokens
+    incur a KV-cache rewind (and a hybrid-cache recovery pass when needed).
+    After a divergence, the pointer is resynced by finding the longest
+    suffix (up to ``resync_ngram_max``) of recently emitted tokens inside
+    ``reference_ids[ref_pos : ref_pos + resync_window]`` — so a typo
+    correction or insertion in the model's output does not discard the
+    rest of the prediction.
+
+    Args:
+        reference_ids (Sequence[int]): Token ids of the predicted output
+          (tokenized with the same tokenizer as the model).
+        num_draft_tokens (int): Number of tokens drafted per round.
+          Default: ``4``.
+        resync_ngram_max (int): Max n-gram size for suffix-match resync.
+          Default: ``3``.
+        resync_window (int): Max positions ahead of the pointer to scan
+          during resync. Default: ``32``.
+
+    Yields:
+        Tuple[int, mx.array, bool, int]: ``(token, logprobs, from_draft,
+          rejected_this_round)``. ``from_draft`` is True when the token
+          matches the prediction. ``rejected_this_round`` is non-zero only
+          on the bonus (model-sampled) token at the end of a round and
+          counts the draft tokens rejected in that round.
+    """
+    y = prompt.astype(mx.uint32)
+    prev_tokens = None
+    ref = [int(t) for t in reference_ids]
+    ref_len = len(ref)
+
+    if prompt_cache is None:
+        model_cache = cache.make_prompt_cache(model)
+    else:
+        model_cache = prompt_cache
+
+    if not cache.can_trim_prompt_cache(model_cache):
+        types = {type(c).__name__ for c in model_cache if not c.is_trimmable()}
+        raise ValueError(
+            "Prompt-lookup decoding requires a trimmable prompt cache "
+            f"(got {types})."
+        )
+
+    sampler = sampler or (lambda x: mx.argmax(x, axis=-1))
+
+    quantize_cache_fn = functools.partial(
+        maybe_quantize_kv_cache,
+        quantized_kv_start=quantized_kv_start,
+        kv_group_size=kv_group_size,
+        kv_bits=kv_bits,
+    )
+
+    def _process_and_sample(tokens, logits):
+        if logits_processors:
+            for processor in logits_processors:
+                logits = processor(tokens, logits)
+        logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+        y = sampler(logprobs)
+        return y, logprobs
+
+    def _step(model, cache_, y, n_predict=1):
+        with mx.stream(generation_stream):
+            logits = model(y[None], cache=cache_)
+            logits = logits[:, -n_predict:, :]
+            quantize_cache_fn(cache_)
+            if logits_processors:
+                nonlocal prev_tokens
+                out_y, out_logprobs = [], []
+                if n_predict > 1:
+                    y = y[: -(n_predict - 1)]
+                for i in range(n_predict):
+                    prev_tokens = (
+                        mx.concatenate([prev_tokens, y])
+                        if prev_tokens is not None
+                        else y
+                    )
+                    y, logprobs = _process_and_sample(prev_tokens, logits[:, i, :])
+                    out_y.append(y)
+                    out_logprobs.append(logprobs)
+                return mx.concatenate(out_y, axis=0), mx.concatenate(
+                    out_logprobs, axis=0
+                )
+            else:
+                return _process_and_sample(None, logits.squeeze(0))
+
+    def _prefill(model, cache_, y):
+        while y.size > 1:
+            n_to_process = min(prefill_step_size, y.size - 1)
+            model(y[:n_to_process][None], cache=cache_)
+            quantize_cache_fn(cache_)
+            mx.eval([c.state for c in cache_])
+            y = y[n_to_process:]
+            mx.clear_cache()
+        return y
+
+    # Hybrid model support (e.g. Qwen3.5): mirror the pattern from
+    # speculative_generate_step. ArraysCache layers can't be trimmed, so
+    # on rejection we snapshot before verify and replay accepted tokens.
+    has_arrays_cache = any(isinstance(c, ArraysCache) for c in model_cache)
+    _hybrid_state: dict = {"arrays": {}, "kv_offsets": {}, "verify_input": None}
+
+    def _save_hybrid_state(verify_input):
+        _hybrid_state["verify_input"] = verify_input
+        _hybrid_state["arrays"] = {
+            i: list(c.cache)
+            for i, c in enumerate(model_cache)
+            if isinstance(c, ArraysCache)
+        }
+        _hybrid_state["kv_offsets"] = {
+            i: c.offset
+            for i, c in enumerate(model_cache)
+            if isinstance(c, KVCache)
+        }
+
+    def _rewind_cache(num_draft, num_accept):
+        cache.trim_prompt_cache(model_cache, num_draft - num_accept)
+        if not (has_arrays_cache and num_draft > num_accept):
+            return
+        saved_arrays = _hybrid_state["arrays"]
+        saved_kv_offsets = _hybrid_state["kv_offsets"]
+        verify_input = _hybrid_state["verify_input"]
+        if not saved_arrays or verify_input is None:
+            return
+        for i, c in enumerate(model_cache):
+            if isinstance(c, KVCache) and i in saved_kv_offsets:
+                c.offset = saved_kv_offsets[i]
+        for i, c in enumerate(model_cache):
+            if isinstance(c, ArraysCache) and i in saved_arrays:
+                c.cache = list(saved_arrays[i])
+        rejected = num_draft - num_accept
+        accepted = verify_input[:-rejected]
+        with mx.stream(generation_stream):
+            model(accepted[None], cache=model_cache)
+            mx.eval([c.state for c in model_cache if isinstance(c, ArraysCache)])
+
+    def _resync(emitted, start):
+        """Longest-suffix match of ``emitted`` inside ``ref[start : start+W]``.
+        Returns the new pointer (``j + k``) or ``None`` if no match."""
+        window_end = min(ref_len, start + resync_window)
+        if window_end <= start:
+            return None
+        max_k = min(resync_ngram_max, len(emitted))
+        for k in range(max_k, 0, -1):
+            suffix = emitted[-k:]
+            # search inside [start, window_end - k]
+            j = start
+            end = window_end - k
+            while j <= end:
+                if ref[j : j + k] == suffix:
+                    return j + k
+                j += 1
+        return None
+
+    with mx.stream(generation_stream):
+        y = _prefill(model, model_cache, y)
+
+    ntoks = 0
+    num_draft = 0
+    n = 0
+    ref_pos = 0
+    emitted: List[int] = []
+
+    try:
+        while True:
+            remaining = max_tokens - ntoks
+            if remaining <= 0:
+                break
+
+            available = max(0, ref_len - ref_pos)
+            num_draft = min(num_draft_tokens, available, max(0, remaining - 1))
+
+            if prev_tokens is not None:
+                prev_tokens = prev_tokens[: prev_tokens.size - y.size - num_draft + 1]
+
+            if num_draft > 0:
+                draft_tokens = mx.array(ref[ref_pos : ref_pos + num_draft], mx.uint32)
+                verify_input = mx.concatenate([y, draft_tokens])
+            else:
+                draft_tokens = mx.array([], mx.uint32)
+                verify_input = y
+
+            if has_arrays_cache:
+                _save_hybrid_state(verify_input)
+            tokens, logprobs = _step(model, model_cache, verify_input, num_draft + 1)
+            mx.eval(tokens, draft_tokens)
+            draft_list = draft_tokens.tolist() if num_draft > 0 else []
+            tokens_list = tokens.tolist()
+
+            n = 0
+            while n < num_draft:
+                tn, dtn, lpn = tokens_list[n], draft_list[n], logprobs[n]
+                if tn != dtn:
+                    break
+                n += 1
+                ntoks += 1
+                emitted.append(tn)
+                yield tn, lpn, True, 0
+                if ntoks == max_tokens:
+                    break
+
+            bonus_token = None
+            bonus_from_draft = False
+            rejected_this_round = num_draft - n
+            if ntoks < max_tokens:
+                ntoks += 1
+                bonus_token = tokens_list[n]
+                emitted.append(bonus_token)
+                # bonus token counts as "from prediction" when it extends
+                # the reference at the current pointer + n
+                bonus_from_draft = (
+                    (ref_pos + n) < ref_len and bonus_token == ref[ref_pos + n]
+                )
+                yield bonus_token, logprobs[n], bonus_from_draft, rejected_this_round
+
+            if ntoks == max_tokens:
+                break
+
+            # Advance reference pointer over accepted draft tokens.
+            ref_pos += n
+            if bonus_token is not None:
+                if bonus_from_draft:
+                    ref_pos += 1
+                else:
+                    new_pos = _resync(emitted, ref_pos)
+                    if new_pos is not None:
+                        ref_pos = new_pos
+                    # else: keep ref_pos; a longer emitted suffix may
+                    # match on a future round.
+
+            y = mx.array([tokens_list[n]], mx.uint32)
+
+            if prev_tokens is not None:
+                prev_tokens = prev_tokens[: -max(num_draft - n, 1)]
+            _rewind_cache(num_draft, n)
+    finally:
+        _rewind_cache(num_draft, n)
+
+
 def stream_generate(
     model: nn.Module,
     tokenizer: Union[PreTrainedTokenizer, TokenizerWrapper],
     prompt: Union[str, mx.array, List[int]],
     max_tokens: int = 256,
     draft_model: Optional[nn.Module] = None,
+    reference_ids: Optional[Sequence[int]] = None,
     **kwargs,
 ) -> Generator[GenerationResponse, None, None]:
     """
@@ -741,6 +1010,10 @@ def stream_generate(
         draft_model (Optional[nn.Module]): An optional draft model. If provided
           then speculative decoding is used. The draft model must use the same
           tokenizer as the main model. Default: ``None``.
+        reference_ids (Optional[Sequence[int]]): An optional predicted
+          output (tokenized with the same tokenizer). If provided, prompt-
+          lookup decoding is used and ``draft_model`` must be ``None``.
+          Default: ``None``.
         kwargs: The remaining options get passed to :func:`generate_step`.
           See :func:`generate_step` for more details.
 
@@ -764,26 +1037,55 @@ def stream_generate(
 
     kwargs["max_tokens"] = max_tokens
 
-    if draft_model is None:
+    if draft_model is not None and reference_ids is not None:
+        raise ValueError(
+            "draft_model and reference_ids are mutually exclusive"
+        )
+
+    use_prompt_lookup = reference_ids is not None and len(reference_ids) > 0
+
+    if draft_model is None and not use_prompt_lookup:
         kwargs.pop("num_draft_tokens", None)
+        kwargs.pop("resync_ngram_max", None)
+        kwargs.pop("resync_window", None)
         token_generator = generate_step(prompt, model, **kwargs)
         # from_draft always false for non-speculative generation
         token_generator = (
-            (token, logprobs, False) for token, logprobs in token_generator
+            (token, logprobs, False, 0) for token, logprobs in token_generator
+        )
+    elif use_prompt_lookup:
+        kwargs.pop("max_kv_size", None)
+        kwargs.pop("prompt_progress_callback", None)
+        token_generator = prompt_lookup_generate_step(
+            prompt, model, reference_ids, **kwargs
         )
     else:
         kwargs.pop("max_kv_size", None)
         kwargs.pop("prompt_progress_callback", None)
-        token_generator = speculative_generate_step(
+        kwargs.pop("resync_ngram_max", None)
+        kwargs.pop("resync_window", None)
+        spec_gen = speculative_generate_step(
             prompt, model, draft_model, **kwargs
         )
+        token_generator = (
+            (token, logprobs, from_draft, 0)
+            for token, logprobs, from_draft in spec_gen
+        )
+
+    accepted_prediction_tokens = 0
+    rejected_prediction_tokens = 0
     with wired_limit(model, [generation_stream]):
         tic = time.perf_counter()
-        for n, (token, logprobs, from_draft) in enumerate(token_generator):
+        for n, rec in enumerate(token_generator):
+            token, logprobs, from_draft, rejected_this_round = rec
             if n == 0:
                 prompt_time = time.perf_counter() - tic
                 prompt_tps = prompt.size / prompt_time
                 tic = time.perf_counter()
+            if use_prompt_lookup:
+                if from_draft:
+                    accepted_prediction_tokens += 1
+                rejected_prediction_tokens += rejected_this_round
             if token in tokenizer.eos_token_ids:
                 break
 
@@ -802,6 +1104,8 @@ def stream_generate(
                 generation_tps=(n + 1) / (time.perf_counter() - tic),
                 peak_memory=mx.get_peak_memory() / 1e9,
                 finish_reason=None,
+                accepted_prediction_tokens=accepted_prediction_tokens,
+                rejected_prediction_tokens=rejected_prediction_tokens,
             )
 
         detokenizer.finalize()
@@ -816,6 +1120,8 @@ def stream_generate(
             generation_tps=(n + 1) / (time.perf_counter() - tic),
             peak_memory=mx.get_peak_memory() / 1e9,
             finish_reason="stop" if token in tokenizer.eos_token_ids else "length",
+            accepted_prediction_tokens=accepted_prediction_tokens,
+            rejected_prediction_tokens=rejected_prediction_tokens,
         )
 
 

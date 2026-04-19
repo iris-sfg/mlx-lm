@@ -186,6 +186,9 @@ class GenerationArguments:
     top_logprobs: int
     seed: Optional[int]
     chat_template_kwargs: Optional[Dict[str, Any]]
+    # OpenAI "Predicted Outputs": if set, prompt-lookup decoding uses
+    # these token ids as the draft source instead of a draft model.
+    reference_ids: Optional[List[int]] = None
 
 
 @dataclass
@@ -225,6 +228,8 @@ class Response:
     logprob: float
     finish_reason: Optional[str]
     top_tokens: Tuple[Dict[str, Any]]
+    accepted_prediction_tokens: int = 0
+    rejected_prediction_tokens: int = 0
 
 
 class TimeBudget:
@@ -664,6 +669,10 @@ class ResponseGenerator:
         return sm, sequences
 
     def _is_batchable(self, args):
+        # Prompt-lookup decoding runs through _serve_single (per-request
+        # trim/rewind is incompatible with the shared batch cache).
+        if args.reference_ids:
+            return False
         return self.model_provider.is_batchable and args.seed is None
 
     def _generate(self):
@@ -945,6 +954,18 @@ class ResponseGenerator:
                 if self.model_provider.draft_model is not None:
                     cache += make_prompt_cache(self.model_provider.draft_model)
 
+            # PLD routes through stream_generate with reference_ids and
+            # no draft_model. The shared prompt cache for PLD is just the
+            # model cache (strip any draft-cache layers that may have been
+            # appended upstream).
+            use_prompt_lookup = bool(args.reference_ids)
+            if use_prompt_lookup:
+                draft_model_arg = None
+                pld_cache = cache[: len(model.layers)]
+            else:
+                draft_model_arg = draft_model
+                pld_cache = cache
+
             # Process the prompt and generate tokens
             for gen in stream_generate(
                 model=model,
@@ -953,8 +974,9 @@ class ResponseGenerator:
                 max_tokens=args.max_tokens,
                 sampler=sampler,
                 logits_processors=logits_processors,
-                prompt_cache=cache,
-                draft_model=draft_model,
+                prompt_cache=pld_cache,
+                draft_model=draft_model_arg,
+                reference_ids=args.reference_ids if use_prompt_lookup else None,
                 num_draft_tokens=args.num_draft_tokens,
                 prompt_progress_callback=progress,
                 prefill_step_size=self.cli_args.prefill_step_size,
@@ -974,6 +996,8 @@ class ResponseGenerator:
                         _format_top_logprobs(
                             gen.logprobs, args.top_logprobs, tokenizer
                         ),
+                        gen.accepted_prediction_tokens,
+                        gen.rejected_prediction_tokens,
                     )
                 )
                 cache_key.append(gen.token)
@@ -1152,6 +1176,8 @@ class APIHandler(BaseHTTPRequestHandler):
         self.num_draft_tokens = self.body.get(
             "num_draft_tokens", self.response_generator.cli_args.num_draft_tokens
         )
+        # OpenAI "Predicted Outputs": {"type": "content", "content": "..."}
+        self.prediction = self.body.get("prediction")
         self.adapter = self.body.get("adapters", None)
         self.max_tokens = self.body.get("max_completion_tokens", None)
         if self.max_tokens is None:
@@ -1255,6 +1281,8 @@ class APIHandler(BaseHTTPRequestHandler):
         tokens: Optional[List[int]] = None,
         tool_calls: Optional[List[str]] = None,
         reasoning_text: Optional[str] = None,
+        accepted_prediction_tokens: int = 0,
+        rejected_prediction_tokens: int = 0,
     ) -> dict:
         """
         Generate a single response packet based on response type (stream or
@@ -1332,6 +1360,11 @@ class APIHandler(BaseHTTPRequestHandler):
                 response["usage"]["prompt_tokens_details"] = {
                     "cached_tokens": prompt_cache_count,
                 }
+            if accepted_prediction_tokens or rejected_prediction_tokens:
+                response["usage"]["completion_tokens_details"] = {
+                    "accepted_prediction_tokens": accepted_prediction_tokens,
+                    "rejected_prediction_tokens": rejected_prediction_tokens,
+                }
 
         choice = response["choices"][0]
 
@@ -1352,6 +1385,51 @@ class APIHandler(BaseHTTPRequestHandler):
 
         return response
 
+    def _reference_ids_from_prediction(
+        self, request: CompletionRequest
+    ) -> Optional[List[int]]:
+        """Validate the OpenAI ``prediction`` field and tokenize its
+        ``content`` using the target model's tokenizer. Returns ``None``
+        when no prediction was provided; raises ``ValueError`` on any
+        OpenAI-spec violation."""
+        if self.prediction is None:
+            return None
+        if not isinstance(self.prediction, dict):
+            raise ValueError("prediction must be an object")
+        ptype = self.prediction.get("type")
+        if ptype != "content":
+            raise ValueError(
+                f"prediction.type must be 'content', got {ptype!r}"
+            )
+        content = self.prediction.get("content")
+        if not isinstance(content, str):
+            raise ValueError(
+                "prediction.content must be a string"
+            )
+        if request.tools:
+            raise ValueError(
+                "prediction is not supported together with tools"
+            )
+        if self.requested_draft_model not in (None, "default_model", ""):
+            raise ValueError(
+                "prediction is not supported together with an explicit draft_model"
+            )
+        if not content:
+            return None
+        tokenizer = self.response_generator.model_provider.tokenizer
+        if tokenizer is None:
+            # Model not loaded yet — fall back to re-loading via model_provider.
+            model_path = self.requested_model
+            if model_path == "default_model":
+                model_path = self.response_generator.cli_args.model
+            _, tokenizer = self.response_generator.model_provider.load(
+                model_path, self.adapter, None
+            )
+        # Predicted content is assistant text, not a chat message — no
+        # special tokens / chat template.
+        ids = tokenizer.encode(content, add_special_tokens=False)
+        return list(ids)
+
     def handle_completion(self, request: CompletionRequest, stop_words: List[str]):
         """
         Generate a response to a prompt and send it to the client in a single batch.
@@ -1360,6 +1438,14 @@ class APIHandler(BaseHTTPRequestHandler):
             prompt (List[int]): The tokenized prompt.
             stop_words (List[str]): A list of stop words
         """
+        try:
+            reference_ids = self._reference_ids_from_prediction(request)
+        except ValueError as e:
+            self._set_completion_headers(400)
+            self.end_headers()
+            self.wfile.write(json.dumps({"error": str(e)}).encode())
+            return
+
         args = GenerationArguments(
             model=ModelDescription(
                 model=self.requested_model,
@@ -1390,6 +1476,7 @@ class APIHandler(BaseHTTPRequestHandler):
             top_logprobs=self.top_logprobs,
             seed=self.seed,
             chat_template_kwargs=self.chat_template_kwargs,
+            reference_ids=reference_ids,
         )
 
         # Keep connection allive during long prompt processing (and also log
@@ -1438,6 +1525,8 @@ class APIHandler(BaseHTTPRequestHandler):
         token_logprobs = []
         top_tokens = []
 
+        accepted_prediction_tokens = 0
+        rejected_prediction_tokens = 0
         try:
             for gen in response:
                 logging.debug(gen.text)
@@ -1457,6 +1546,8 @@ class APIHandler(BaseHTTPRequestHandler):
 
                 # Add the tokens and logprobs to the vars.
                 tokens.append(gen.token)
+                accepted_prediction_tokens = gen.accepted_prediction_tokens
+                rejected_prediction_tokens = gen.rejected_prediction_tokens
                 if args.logprobs:
                     token_logprobs.append(gen.logprob)
                 if args.top_logprobs > 0:
@@ -1508,6 +1599,8 @@ class APIHandler(BaseHTTPRequestHandler):
                         len(ctx.prompt),
                         len(tokens),
                         ctx.prompt_cache_count,
+                        accepted_prediction_tokens,
+                        rejected_prediction_tokens,
                     )
                     self.wfile.write(f"data: {json.dumps(resp)}\n\n".encode())
                     self.wfile.flush()
@@ -1525,6 +1618,8 @@ class APIHandler(BaseHTTPRequestHandler):
                     tokens=tokens,
                     reasoning_text=reasoning_text,
                     tool_calls=tool_formatter(tool_calls),
+                    accepted_prediction_tokens=accepted_prediction_tokens,
+                    rejected_prediction_tokens=rejected_prediction_tokens,
                 )
                 if logging.getLogger().isEnabledFor(logging.DEBUG):
                     response_debug = json.dumps(resp, indent="\t")
@@ -1543,6 +1638,8 @@ class APIHandler(BaseHTTPRequestHandler):
         prompt_token_count: Optional[int] = None,
         completion_token_count: Optional[int] = None,
         prompt_cache_count: Optional[int] = None,
+        accepted_prediction_tokens: int = 0,
+        rejected_prediction_tokens: int = 0,
     ):
         response = {
             "id": self.request_id,
@@ -1560,6 +1657,11 @@ class APIHandler(BaseHTTPRequestHandler):
         if prompt_cache_count is not None and prompt_cache_count >= 0:
             response["usage"]["prompt_tokens_details"] = {
                 "cached_tokens": prompt_cache_count,
+            }
+        if accepted_prediction_tokens or rejected_prediction_tokens:
+            response["usage"]["completion_tokens_details"] = {
+                "accepted_prediction_tokens": accepted_prediction_tokens,
+                "rejected_prediction_tokens": rejected_prediction_tokens,
             }
         return response
 

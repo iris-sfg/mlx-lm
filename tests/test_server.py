@@ -205,6 +205,51 @@ class TestServer(unittest.TestCase):
         self.assertIn("id", response_body)
         self.assertIn("choices", response_body)
 
+    def test_handle_chat_completions_with_prediction(self):
+        # Parity: with greedy decoding, the output text must match the
+        # baseline regardless of the prediction content. The response
+        # should carry accepted/rejected prediction counters.
+        url = f"http://localhost:{self.port}/v1/chat/completions"
+        base_body = {
+            "model": "chat_model",
+            "max_tokens": 12,
+            "temperature": 0.0,
+            "messages": [{"role": "user", "content": "Hello!"}],
+        }
+        baseline = json.loads(requests.post(url, json=base_body).text)
+        baseline_text = baseline["choices"][0]["message"]["content"]
+
+        # (a) Prediction == baseline → all tokens accepted.
+        predicted = dict(base_body)
+        predicted["prediction"] = {"type": "content", "content": baseline_text}
+        resp = json.loads(requests.post(url, json=predicted).text)
+        self.assertEqual(
+            resp["choices"][0]["message"]["content"], baseline_text
+        )
+        usage = resp.get("usage", {})
+        details = usage.get("completion_tokens_details", {})
+        self.assertIn("accepted_prediction_tokens", details)
+        self.assertGreater(details["accepted_prediction_tokens"], 0)
+        self.assertEqual(details.get("rejected_prediction_tokens", 0), 0)
+
+        # (b) Prediction with a typo → output still matches baseline.
+        if len(baseline_text) > 3:
+            mangled = baseline_text[:3] + "X" + baseline_text[3:]
+        else:
+            mangled = baseline_text + "X"
+        typo_body = dict(base_body)
+        typo_body["prediction"] = {"type": "content", "content": mangled}
+        typo_resp = json.loads(requests.post(url, json=typo_body).text)
+        self.assertEqual(
+            typo_resp["choices"][0]["message"]["content"], baseline_text
+        )
+
+        # (c) Invalid prediction type → 400.
+        bad = dict(base_body)
+        bad["prediction"] = {"type": "image", "content": "oops"}
+        r = requests.post(url, json=bad)
+        self.assertEqual(r.status_code, 400)
+
     def test_handle_models(self):
         url = f"http://localhost:{self.port}/v1/models"
         response = requests.get(url)

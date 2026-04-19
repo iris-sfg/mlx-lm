@@ -110,6 +110,20 @@ curl localhost:8080/v1/chat/completions \
 - `num_draft_tokens`: (Optional) The number of draft tokens the draft model
   should predict at once. Defaults to `3`.
 
+- `prediction`: (Optional) An OpenAI-compatible [Predicted
+  Output](https://platform.openai.com/docs/guides/predicted-outputs) object
+  used to accelerate generation when you already have a good guess of what
+  the model will produce (e.g. rewriting a file, cleaning up dictation,
+  targeted edits). Shape: `{"type": "content", "content": "<predicted
+  text>"}`. The server tokenizes the predicted content and uses it as the
+  draft source for prompt-lookup decoding — no draft model required. On
+  divergence, the pointer into the prediction is resynced by n-gram match
+  against recently emitted tokens, so typos, insertions, or short
+  rewrites do not cancel the remaining speedup. Mutually exclusive with
+  `draft_model` and `tools`. The response's `usage.completion_tokens_details`
+  reports `accepted_prediction_tokens` and `rejected_prediction_tokens`,
+  matching OpenAI's contract.
+
 ### Response Fields
 
 - `id`: A unique identifier for the chat.

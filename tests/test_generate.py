@@ -116,6 +116,97 @@ class TestGenerate(unittest.TestCase):
         # from the target model, and last two should be drafts
         self.assertEqual(drafted, [True, True, False, True, True])
 
+    def test_stream_generate_prompt_lookup_parity(self):
+        # Parity: PLD with a greedy sampler must emit the same tokens as
+        # non-speculative greedy generation, regardless of the prediction.
+        sampler = make_sampler(temp=0.0)
+        messages = [{"role": "user", "content": "hello"}]
+        prompt = self.tokenizer.apply_chat_template(
+            messages,
+            add_generation_prompt=True,
+        )
+
+        baseline = [
+            r.token
+            for r in stream_generate(
+                model=self.model,
+                tokenizer=self.tokenizer,
+                prompt=prompt,
+                max_tokens=12,
+                sampler=sampler,
+            )
+        ]
+
+        # (a) Prediction = baseline itself → every token should match.
+        perfect = [
+            (r.token, r.from_draft, r.accepted_prediction_tokens)
+            for r in stream_generate(
+                model=self.model,
+                tokenizer=self.tokenizer,
+                prompt=prompt,
+                max_tokens=12,
+                sampler=sampler,
+                reference_ids=baseline,
+                num_draft_tokens=4,
+            )
+        ]
+        self.assertEqual([t for t, _, _ in perfect], baseline)
+        # Almost all tokens should be from_draft=True. The bonus token
+        # at the final round may be False if the model stops, so >= len-1.
+        accepted = sum(1 for _, fd, _ in perfect if fd)
+        self.assertGreaterEqual(accepted, len(baseline) - 1)
+
+        # (b) Prediction with a typo in the middle → output must still
+        # match the baseline exactly (model corrects via rejection).
+        ref_typo = list(baseline)
+        if len(ref_typo) > 3:
+            ref_typo[3] = (ref_typo[3] + 7) % self.model.args.vocab_size
+        typo_tokens = [
+            r.token
+            for r in stream_generate(
+                model=self.model,
+                tokenizer=self.tokenizer,
+                prompt=prompt,
+                max_tokens=12,
+                sampler=sampler,
+                reference_ids=ref_typo,
+                num_draft_tokens=4,
+            )
+        ]
+        self.assertEqual(typo_tokens, baseline)
+
+        # (c) Prediction unrelated to the prompt → output must still
+        # match the baseline (PLD never changes greedy semantics).
+        unrelated = [5, 9, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43]
+        unrelated_tokens = [
+            r.token
+            for r in stream_generate(
+                model=self.model,
+                tokenizer=self.tokenizer,
+                prompt=prompt,
+                max_tokens=12,
+                sampler=sampler,
+                reference_ids=unrelated,
+                num_draft_tokens=4,
+            )
+        ]
+        self.assertEqual(unrelated_tokens, baseline)
+
+    def test_stream_generate_prompt_lookup_mutex(self):
+        sampler = make_sampler(temp=0.0)
+        prompt = self.tokenizer.encode("hello")
+        gen = stream_generate(
+            model=self.model,
+            tokenizer=self.tokenizer,
+            prompt=prompt,
+            max_tokens=2,
+            sampler=sampler,
+            draft_model=self.model,
+            reference_ids=[1, 2, 3],
+        )
+        with self.assertRaises(ValueError):
+            next(iter(gen))
+
     def test_stream_generate_input_embeddings(self):
         sampler = make_sampler(temp=0.0)  # determinate sampler
 
